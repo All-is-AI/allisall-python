@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -27,7 +27,7 @@ from allisall import (
     ValueLine,
     ValueModel,
 )
-from allisall._decode import ShapeError, build, decode, parse
+from allisall._decode import ShapeError, build, check_supported, decode, parse
 from allisall._encode import encode_body
 from samples import sample
 
@@ -110,6 +110,9 @@ def attributed_event(**members: Any) -> dict[str, Any]:
         "cost": None,
         "tokens_in": None,
         "tokens_out": None,
+        "tokens_in_cache_read": None,
+        "tokens_in_cache_write": None,
+        "tokens_in_cache_write_long": None,
         "model": None,
         "client_key": None,
         "source": "api",
@@ -117,6 +120,7 @@ def attributed_event(**members: Any) -> dict[str, Any]:
         "import_batch_id": None,
         "client_id": None,
         "client_name": None,
+        "cost_basis": None,
     }
     event.update(members)
     return event
@@ -430,6 +434,9 @@ def test_free_form_metadata_keeps_plain_numbers() -> None:
                 "cost": None,
                 "tokens_in": None,
                 "tokens_out": None,
+                "tokens_in_cache_read": None,
+                "tokens_in_cache_write": None,
+                "tokens_in_cache_write_long": None,
                 "model": None,
                 "currency": None,
                 "metadata": {"ratio": 0.25, "count": 2, "nested": [{"x": 1.5}]},
@@ -474,3 +481,165 @@ def test_a_non_json_number_is_the_wrong_shape(constant: str) -> None:
 def test_a_body_that_is_not_json_is_the_wrong_shape(body: bytes) -> None:
     with pytest.raises(ShapeError, match="not JSON"):
         decode(ClientValue, body)
+
+
+# --- Token pricing: the snapshot's versions, and the open sets ---
+
+
+def test_cost_basis_decodes_to_the_enum_or_the_unknown_str() -> None:
+    from allisall import CostBasis
+
+    known = build(AttributedEvent, attributed_event(cost_basis="price_table"))
+    assert known.cost_basis is CostBasis.PRICE_TABLE
+    unknown = build(AttributedEvent, attributed_event(cost_basis="a_basis_added_later"))
+    assert unknown.cost_basis == "a_basis_added_later"
+    assert type(unknown.cost_basis) is str
+    assert build(AttributedEvent, attributed_event()).cost_basis is None
+
+
+def test_an_unpriceable_reason_decodes_to_the_enum_or_the_unknown_str() -> None:
+    from allisall import UnpriceableModel, UnpriceableReason
+
+    known = build(UnpriceableModel, {"model": "m", "events": 2, "reason": "cache_rate_missing"})
+    assert known.reason is UnpriceableReason.CACHE_RATE_MISSING
+    unknown = build(UnpriceableModel, {"model": "m", "events": 2, "reason": "a_reason_later"})
+    assert unknown.reason == "a_reason_later"
+    assert type(unknown.reason) is str
+
+
+def calculation(snapshot: dict[str, Any]) -> bytes:
+    from allisall import Calculation
+
+    body = sample(Calculation)
+    body["snapshot"] = snapshot
+    return json.dumps(body).encode()
+
+
+def test_a_snapshot_decodes_to_the_class_of_its_version_with_exact_rates() -> None:
+    from allisall import (
+        Calculation,
+        CalculationSnapshotV1,
+        CalculationSnapshotV2,
+    )
+
+    v1 = sample(CalculationSnapshotV1)
+    v1["cost"]["token_lines"][0]["in_rate"] = "__in__"
+    v2 = sample(CalculationSnapshotV2)
+    v2["cost"]["token_lines"][0]["input_per_million"] = "__in__"
+    v2["cost"]["token_lines"][0]["cache_read_per_million"] = None
+
+    old = decode(Calculation, calculation(v1).replace(b'"__in__"', b"0.000000123456789"))
+    assert isinstance(old.snapshot, CalculationSnapshotV1)
+    assert old.snapshot.snapshot_version == 1
+    assert old.snapshot.cost.token_lines[0].in_rate == Decimal("0.000000123456789")
+    assert str(old.snapshot.cost.token_lines[0].in_rate) == "1.23456789E-7"
+
+    new = decode(Calculation, calculation(v2).replace(b'"__in__"', b"0.123456"))
+    assert isinstance(new.snapshot, CalculationSnapshotV2)
+    assert new.snapshot.snapshot_version == 2
+    line = new.snapshot.cost.token_lines[0]
+    assert str(line.input_per_million) == "0.123456"
+    assert line.cache_read_per_million is None
+    assert new.snapshot.cost.coverage.untokened_events == 1
+
+
+def test_a_snapshot_with_the_other_version_s_members_is_the_wrong_shape() -> None:
+    from allisall import Calculation, CalculationSnapshotV1
+
+    # Version 1's members under version 2's number: the version chooses the class.
+    v1 = sample(CalculationSnapshotV1)
+    v1["snapshot_version"] = 2
+    with pytest.raises(ShapeError, match="required member"):
+        decode(Calculation, calculation(v1))
+
+
+@pytest.mark.parametrize("version", ["2", None, True, 2.5])
+def test_a_snapshot_version_the_sdk_cannot_read_is_the_wrong_shape(version: object) -> None:
+    # An integer the SDK does not know is a later version; anything else is not a version.
+    from allisall import Calculation, CalculationSnapshotV2
+
+    snapshot = sample(CalculationSnapshotV2)
+    snapshot["snapshot_version"] = version
+    with pytest.raises(ShapeError) as raised:
+        decode(Calculation, calculation(snapshot))
+    assert raised.value.pointer == "/snapshot/snapshot_version"
+
+
+def test_a_snapshot_with_no_version_is_the_wrong_shape() -> None:
+    from allisall import Calculation, CalculationSnapshotV2
+
+    snapshot = sample(CalculationSnapshotV2)
+    del snapshot["snapshot_version"]
+    with pytest.raises(ShapeError, match="snapshot_version"):
+        decode(Calculation, calculation(snapshot))
+
+
+def test_a_later_snapshot_version_decodes_to_the_unknown_snapshot_with_exact_numbers() -> None:
+    from allisall import Calculation, UnknownCalculationSnapshot
+
+    body = calculation({"snapshot_version": 3, "cost": {"total": "__money__", "hours": [1, 2]}})
+    body = body.replace(b'"__money__"', b"0.12345678901234567890")
+    later = decode(Calculation, body).snapshot
+    assert isinstance(later, UnknownCalculationSnapshot)
+    assert later.snapshot_version == 3
+    cost = later.raw["cost"]
+    assert isinstance(cost, dict)
+    assert cost["total"] == Decimal("0.12345678901234567890")
+    assert str(cost["total"]) == "0.12345678901234567890"
+    assert cost["hours"] == [1, 2]
+    assert all(type(hour) is int for hour in cost["hours"])
+
+
+def test_every_type_holding_the_snapshot_admits_the_unknown_snapshot() -> None:
+    import dataclasses
+    import typing
+
+    from allisall import CalculationSnapshotV1, UnknownCalculationSnapshot
+    from allisall._generated import responses
+
+    holders = []
+    for cls in vars(responses).values():
+        if not (isinstance(cls, type) and dataclasses.is_dataclass(cls)):
+            continue
+        for name, hint in typing.get_type_hints(cls).items():
+            args = typing.get_args(hint)
+            if CalculationSnapshotV1 in args:
+                holders.append(f"{cls.__name__}.{name}")
+                assert UnknownCalculationSnapshot in args, f"{cls.__name__}.{name}"
+    assert holders == ["Calculation.snapshot"]
+
+
+def test_a_public_report_keeps_its_snapshot_version_as_a_plain_int() -> None:
+    import typing
+
+    from allisall import PublicReport
+    from allisall._generated import responses
+
+    assert typing.get_type_hints(responses.PublicReportSnapshot)["snapshot_version"] is int
+    body = sample(PublicReport)
+    for version in (1, 2, 3):
+        body["snapshot"]["snapshot_version"] = version
+        read = decode(PublicReport, json.dumps(body)).snapshot.snapshot_version
+        assert read == version
+        assert type(read) is int
+
+
+@dataclass(frozen=True, kw_only=True)
+class _First:
+    kind: Literal[1]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Second:
+    kind: Literal[1, 2]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Holder:
+    item: _First | _Second
+
+
+def test_a_union_whose_branches_share_a_discriminator_value_is_refused() -> None:
+    # Only a value that names one branch can choose it.
+    with pytest.raises(TypeError, match="does not support"):
+        check_supported(_Holder)

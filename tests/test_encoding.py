@@ -49,7 +49,17 @@ def test_unusable_cost_is_refused_before_sending(
     assert harness.requests == []
 
 
-@pytest.mark.parametrize("member", ["quantity", "tokens_in", "tokens_out"])
+@pytest.mark.parametrize(
+    "member",
+    [
+        "quantity",
+        "tokens_in",
+        "tokens_out",
+        "tokens_in_cache_read",
+        "tokens_in_cache_write",
+        "tokens_in_cache_write_long",
+    ],
+)
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
 def test_non_finite_numbers_are_refused(
     make: Callable[..., Harness], member: str, value: float
@@ -58,6 +68,23 @@ def test_non_finite_numbers_are_refused(
     with pytest.raises(ValueError, match=member):
         harness.ingest([event(0, **{member: value})])
     assert harness.requests == []
+
+
+def test_the_cache_counts_are_sent_as_given_even_over_tokens_in(
+    make: Callable[..., Harness],
+) -> None:
+    # The API judges the counts against tokens_in; the SDK sends them unchanged.
+    text = sent_text(
+        make(),
+        tokens_in=10,
+        tokens_in_cache_read=8,
+        tokens_in_cache_write=4,
+        tokens_in_cache_write_long=0,
+    )
+    assert (
+        '"tokens_in":10,"tokens_in_cache_read":8,"tokens_in_cache_write":4,'
+        '"tokens_in_cache_write_long":0'
+    ) in text
 
 
 def test_a_non_finite_metadata_number_is_refused(make: Callable[..., Harness]) -> None:

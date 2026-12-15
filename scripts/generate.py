@@ -99,8 +99,17 @@ REQUEST_MONEY_MEMBERS = (
     "ValueLineItemInput.unit_value",
     "CostLineItemCreate.monthly_amount",
     "CostLineItemPatch.monthly_amount",
-    "ModelRateInput.input_per_1k",
-    "ModelRateInput.output_per_1k",
+    *(
+        f"{schema}.{rate}"
+        for schema in ("ModelRateInput", "PriceTierInput")
+        for rate in (
+            "input_per_million",
+            "output_per_million",
+            "cache_read_per_million",
+            "cache_write_per_million",
+            "cache_write_long_per_million",
+        )
+    ),
 )
 
 REQUEST_OVERRIDES: dict[str, str] = {
@@ -110,11 +119,32 @@ REQUEST_OVERRIDES: dict[str, str] = {
     "DateInput": f"{TYPES}.DateInput",
 }
 
+# A later `snapshot_version` may be served without a new API version, and the SDK returns it
+# rather than refusing it. The responses run therefore reads a copy in which the snapshot's
+# `oneOf` gains this third branch, whose class is hand-written, so every annotation that holds
+# the snapshot admits it.
+UNKNOWN_SNAPSHOT = "UnknownCalculationSnapshot"
+
 RESPONSE_OVERRIDES: dict[str, str] = {
     "Money": "decimal.Decimal",
+    # The public report's snapshot_version, an integer enum the generator would write as an
+    # IntEnum the SDK does not export. A version is a plain int, so a later one decodes like any
+    # integer. The field-scoped entry types the field; the second keeps the generator from
+    # writing the enum class, which nothing would then read.
+    "PublicReportSnapshot.snapshot_version": "builtins.int",
+    "PublicReportSnapshotSnapshotVersion": "builtins.int",
     "ErrorCode": f"{TYPES}.ErrorCode",
     "FieldErrorCode": f"{TYPES}.FieldErrorCode",
     "EventCategory": f"{TYPES}.EventCategory",
+    # The hand-written snapshot of a later version, added to the copy by `with_unknown_snapshot`.
+    UNKNOWN_SNAPSHOT: f"{TYPES}.{UNKNOWN_SNAPSHOT}",
+}
+
+# The response classes that take a hand-written base, which adds a method and no field: the
+# price table and its rates gain `to_input`, the body that sets the table they were read from.
+RESPONSE_BASE_CLASSES: dict[str, str] = {
+    "PriceTable": "allisall._price_table.PriceTableBase",
+    "ModelRate": "allisall._price_table.ModelRateBase",
 }
 
 # Names the generator invents for an inline object that would otherwise end in a digit.
@@ -212,12 +242,34 @@ def subset(spec: dict[str, Any], names: set[str]) -> dict[str, Any]:
     }
 
 
+def with_unknown_snapshot(document: dict[str, Any]) -> dict[str, Any]:
+    """The responses copy, with `CalculationSnapshot`'s `oneOf` widened by the hand-written
+    branch for a later version. Raises `ValueError` when the snapshot is not a `oneOf`, so a
+    change to its shape is decided before the SDK reads it."""
+    schemas: dict[str, Any] = document["components"]["schemas"]
+    snapshot = schemas.get("CalculationSnapshot")
+    if snapshot is None:
+        return document
+    if not isinstance(snapshot.get("oneOf"), list):
+        raise ValueError("CalculationSnapshot is not a oneOf; decide how a later version reads")
+    out = json.loads(json.dumps(document))
+    out_schemas: dict[str, Any] = out["components"]["schemas"]
+    out_schemas["CalculationSnapshot"]["oneOf"].append({"$ref": f"{SCHEMA_REF}{UNKNOWN_SNAPSHOT}"})
+    out_schemas[UNKNOWN_SNAPSHOT] = {
+        "type": "object",
+        "required": ["snapshot_version", "raw"],
+        "properties": {"snapshot_version": {"type": "integer"}, "raw": {"type": "object"}},
+    }
+    return out
+
+
 def run_generator(
     document: dict[str, Any],
     output: Path,
     flags: Iterable[str],
     overrides: dict[str, str],
     name_map: dict[str, str] | None = None,
+    base_classes: dict[str, str] | None = None,
 ) -> None:
     with tempfile.TemporaryDirectory() as scratch:
         source = Path(scratch) / "openapi.yaml"
@@ -239,6 +291,8 @@ def run_generator(
         ]
         if name_map:
             command += ["--model-name-map", json.dumps(name_map)]
+        if base_classes:
+            command += ["--base-class-map", json.dumps(base_classes)]
         subprocess.run(command, check=True, cwd=PACKAGE, capture_output=True, text=True)
 
 
@@ -262,15 +316,19 @@ def generate(spec_path: Path, out_dir: Path) -> None:
         REQUEST_OVERRIDES,
     )
     run_generator(
-        subset(spec, reached(spec, response_roots(spec))),
+        with_unknown_snapshot(subset(spec, reached(spec, response_roots(spec)))),
         responses,
         RESPONSE_FLAGS,
         RESPONSE_OVERRIDES,
         RESPONSE_NAME_MAP,
+        RESPONSE_BASE_CLASSES,
     )
     files = [str(requests), str(responses)]
     # The package's own configuration applies, so the files pass the lint unchanged.
     ruff("check", "--fix-only", "--quiet", "--config", str(PACKAGE / "pyproject.toml"), *files)
+    # An override to `builtins.int` makes the generator import `int` from `builtins`. Removing
+    # that import is safe, though ruff files the fix as unsafe in general.
+    ruff("check", "--fix-only", "--quiet", "--unsafe-fixes", "--select", "UP029", *files)
     ruff("format", "--quiet", "--config", str(PACKAGE / "pyproject.toml"), *files)
 
 

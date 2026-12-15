@@ -30,7 +30,14 @@ ENVELOPE_BYTES = len(b'{"events":[') + len(b"]}")
 MAX_EVENT_BYTES = BODY_LIMIT - ENVELOPE_BYTES
 """The largest single event that can be sent, in bytes of encoded JSON: 3,999,987."""
 
-_NUMERIC_MEMBERS = ("quantity", "tokens_in", "tokens_out")
+_NUMERIC_MEMBERS = (
+    "quantity",
+    "tokens_in",
+    "tokens_out",
+    "tokens_in_cache_read",
+    "tokens_in_cache_write",
+    "tokens_in_cache_write_long",
+)
 
 
 @dataclass(frozen=True)

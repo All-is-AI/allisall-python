@@ -121,9 +121,10 @@ DisclosureKind: TypeAlias = Literal[
     "unattributed",
     "partial",
     "truncated",
+    "outside_model",
 ]
 """
-A coverage finding on a report. Each kind appears at most once per report. `no_value_model` means the client had no value model for the period. It replaces every other finding about value, so `empty`, `unpriced`, `key_unset`, `unmatched`, `unattributable` and `precedes` never appear beside it. `facts` per kind: `no_value_model` `{}`; `empty` `{}`; `unpriced` `{outcome_types: [{outcome_type, quantity}], outcome_types_omitted}`, at most 100 outcome types by quantity, largest first, with `outcome_types_omitted` counting the rest, which a report composed before the count existed lacks; `key_unset` `{}`; `unmatched` `{keys}`; `unattributable` `{events}`; `precedes` `{}`; `unpriceable` `{models}`; `uncosted` `{events}`; `token_valued` `{events}`; `unattributed` `{line_items}`; `partial` `{line_items}`; `truncated` `{prorated_through}`.
+A coverage finding on a report. Each kind appears at most once per report. `no_value_model` means the client had no value model for the period. It replaces every other finding about value, so `empty`, `unpriced`, `key_unset`, `unmatched`, `unattributable` and `precedes` never appear beside it. `facts` per kind: `no_value_model` `{}`; `empty` `{}`; `unpriced` `{outcome_types: [{outcome_type, quantity}], outcome_types_omitted}`, at most 100 outcome types by quantity, largest first, with `outcome_types_omitted` counting the rest, which a report composed before the count existed lacks; `key_unset` `{}`; `unmatched` `{keys}`; `unattributable` `{events}`; `precedes` `{}`; `unpriceable` `{models}`; `uncosted` `{events}`; `token_valued` `{events}`; `outside_model` `{events}`; `unattributed` `{line_items}`; `partial` `{line_items}`; `truncated` `{prorated_through}`. `uncosted` counts the model events with no cost and either no token counts or no model; a report composed from a calculation whose snapshot is at `snapshot_version` 1 never lists it. `outside_model` counts the events of another category that carry a cost or token counts, which never count toward cost; it starts excluded, and a version 1 snapshot never lists it.
 """
 
 
@@ -337,29 +338,34 @@ class CostLineItemPatch(TypedDict):
     """
 
 
-class ModelRateInput(TypedDict):
-    model: str
+class PriceTierInput(TypedDict):
     """
-    1 to 200 characters. A name blank after trimming is refused with `required`, and one holding U+0000 with `invalid_format`. Unique within the table after trimming and lower-casing: a name equal to an earlier entry's is refused with `duplicate` at the later entry. Stored as sent.
-    """
-    input_per_1k: MoneyInput
-    """
-    The price of 1,000 input tokens. At least 0 and below 100,000,000, with at most 9 decimal places; more is refused with `too_precise`, never rounded. A rate is not money: $0.000001 per million tokens is 0.000000001 per 1,000. Money computed from a rate keeps 6 decimal places, as an event's `cost` does.
-    """
-    output_per_1k: MoneyInput
-    """
-    The price of 1,000 output tokens. At least 0 and below 100,000,000, with at most 9 decimal places; more is refused with `too_precise`, never rounded. A rate is not money: $0.000001 per million tokens is 0.000000001 per 1,000. Money computed from a rate keeps 6 decimal places, as an event's `cost` does.
+    A prompt-length tier, replacing every base rate for an event over its threshold.
     """
 
-
-class PriceTableSet(TypedDict):
-    currency: NotRequired[Currency]
+    prompt_tokens_over: int
     """
-    Optional, so a caller can `PUT` back the table it read. It cannot change the currency: when sent it must equal the workspace currency, or the request is refused with `400` `validation_failed` and the field code `currency_mismatch` at `/currency`.
+    The tier applies to an event whose `tokens_in` is greater than this. At least 1; absent or `null` is refused with `required`.
     """
-    models: list[ModelRateInput]
+    input_per_million: MoneyInput
     """
-    The complete table, at most 200. `[]` empties it. A longer array is refused at its 201st entry with one `too_many` at `/models`, before any entry is validated.
+    The price of a million uncached input tokens: `tokens_in` less its three cache counts. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded.
+    """
+    output_per_million: MoneyInput
+    """
+    The price of a million output tokens. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded.
+    """
+    cache_read_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens read from a prompt cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. The API checks it against the model's base rates. When they state this rate, the tier must too: absent or `null` is refused with `required`. When they do not, it must be absent or `null`: a number is refused with `invalid_value`.
+    """
+    cache_write_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens written to the vendor's shorter-lived cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. The API checks it against the model's base rates. When they state this rate, the tier must too: absent or `null` is refused with `required`. When they do not, it must be absent or `null`: a number is refused with `invalid_value`.
+    """
+    cache_write_long_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens written to the vendor's longer-lived cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. The API checks it against the model's base rates. When they state this rate, the tier must too: absent or `null` is refused with `required`. When they do not, it must be absent or `null`: a number is refused with `invalid_value`.
     """
 
 
@@ -445,11 +451,23 @@ class EventInput(TypedDict):
     """
     tokens_in: NotRequired[int | None]
     """
-    A negative count is refused with `out_of_range`.
+    Every input token, cached or not. A negative count is refused with `out_of_range`. It must be at least the sum of the three cache counts, which are parts of it; less is refused with `out_of_range`. The rest of it is uncached input.
     """
     tokens_out: NotRequired[int | None]
     """
     A negative count is refused with `out_of_range`.
+    """
+    tokens_in_cache_read: NotRequired[int | None]
+    """
+    Input tokens read from a prompt cache. Part of `tokens_in`, not added to it; absent or `null` means 0. A negative count is refused with `out_of_range`. A count sent without `tokens_in`, 0 included, refuses `tokens_in` with `required`.
+    """
+    tokens_in_cache_write: NotRequired[int | None]
+    """
+    Input tokens written to the vendor's shorter-lived cache, such as a 5-minute or 30-minute cache. Part of `tokens_in`, not added to it; absent or `null` means 0. A negative count is refused with `out_of_range`. A count sent without `tokens_in`, 0 included, refuses `tokens_in` with `required`.
+    """
+    tokens_in_cache_write_long: NotRequired[int | None]
+    """
+    Input tokens written to the vendor's longer-lived cache, such as a 1-hour or 12-hour cache. Part of `tokens_in`, not added to it; absent or `null` means 0. A negative count is refused with `out_of_range`. A count sent without `tokens_in`, 0 included, refuses `tokens_in` with `required`.
     """
     model: NotRequired[str | None]
     """
@@ -474,7 +492,7 @@ class EventBatch(TypedDict):
 
 class ImportMapping(TypedDict):
     """
-    How a CSV file maps onto canonical events. Each row's mapped values are held to the rules of `EventInput`. A `cost` with more than 6 decimal places is refused with `too_precise`, as on ingest. A `quantity` or `cost` cell must be a decimal number, `^[+-]?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$` after trimming, and a `tokens_in` or `tokens_out` cell an integer, `^[+-]?[0-9]+$`; anything else, hexadecimal, underscores, `Inf` and `NaN` included, is refused with `invalid_format`. An empty cell is not provided. An empty `currency` cell declares no currency. An `event_id`, `agent_key`, `client_key`, `event_type`, `outcome_type` or `model` value holds at most 200 characters, as on ingest. A cell is counted after trimming, and a constant as given. A longer value refuses its row with `too_long` at its column, or with a `null` column for a constant. A cell bound to `event_id`, `agent_key`, `client_key`, `category`, `event_type`, `outcome_type` or `model` that is not valid UTF-8 refuses its row with `invalid_format` at its column, as one holding U+0000 does.
+    How a CSV file maps onto canonical events. Each row's mapped values are held to the rules of `EventInput`. A `cost` with more than 6 decimal places is refused with `too_precise`, as on ingest. A `quantity` or `cost` cell must be a decimal number, `^[+-]?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$` after trimming, and a token count cell, `tokens_in`, `tokens_out` or a cache count, an integer, `^[+-]?[0-9]+$`; anything else, hexadecimal, underscores, `Inf` and `NaN` included, is refused with `invalid_format`. An empty cell is not provided. An empty `currency` cell declares no currency. An `event_id`, `agent_key`, `client_key`, `event_type`, `outcome_type` or `model` value holds at most 200 characters, as on ingest. A cell is counted after trimming, and a constant as given. A longer value refuses its row with `too_long` at its column, or with a `null` column for a constant. A cell bound to `event_id`, `agent_key`, `client_key`, `category`, `event_type`, `outcome_type` or `model` that is not valid UTF-8 refuses its row with `invalid_format` at its column, as one holding U+0000 does.
     """
 
     columns: NotRequired[
@@ -490,6 +508,9 @@ class ImportMapping(TypedDict):
                 "cost",
                 "tokens_in",
                 "tokens_out",
+                "tokens_in_cache_read",
+                "tokens_in_cache_write",
+                "tokens_in_cache_write_long",
                 "model",
                 "currency",
                 "event_id",
@@ -512,6 +533,9 @@ class ImportMapping(TypedDict):
                 "cost",
                 "tokens_in",
                 "tokens_out",
+                "tokens_in_cache_read",
+                "tokens_in_cache_write",
+                "tokens_in_cache_write_long",
                 "model",
                 "currency",
             ],
@@ -555,4 +579,50 @@ class OnboardingSkippedStepsSet(TypedDict):
     steps: list[OnboardingStep]
     """
     The steps to mark skipped, at most five. A repeated step is refused with `duplicate`, an unknown one with `invalid_value`. `[]` clears every skip.
+    """
+
+
+class ModelRateInput(TypedDict):
+    """
+    One model's prices per million tokens. A tier states every rate the base rates state, and no cache rate the base rates leave unset.
+    """
+
+    model: str
+    """
+    1 to 200 characters. A name blank after trimming is refused with `required`, and one holding U+0000 with `invalid_format`. Unique within the table after trimming and lower-casing: a name equal to an earlier entry's is refused with `duplicate` at the later entry. Stored as sent.
+    """
+    input_per_million: MoneyInput
+    """
+    The price of a million uncached input tokens: `tokens_in` less its three cache counts. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded.
+    """
+    output_per_million: MoneyInput
+    """
+    The price of a million output tokens. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded.
+    """
+    cache_read_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens read from a prompt cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. Optional: absent or `null` leaves it unset, and an event that needs it is not valued.
+    """
+    cache_write_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens written to the vendor's shorter-lived cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. Optional: absent or `null` leaves it unset, and an event that needs it is not valued.
+    """
+    cache_write_long_per_million: NotRequired[MoneyInput | None]
+    """
+    The price of a million input tokens written to the vendor's longer-lived cache. At least 0 and below 100,000,000, with at most 6 decimal places; more is refused with `too_precise`, never rounded. Optional: absent or `null` leaves it unset, and an event that needs it is not valued.
+    """
+    tiers: NotRequired[list[PriceTierInput] | None]
+    """
+    Optional prompt-length tiers, at most 4; absent or `null` means none. A longer list is refused at its fifth entry with one `too_many` at the list. `prompt_tokens_over` must ascend: a threshold equal to the tier before it is refused with `duplicate`, and one below it with `out_of_range`.
+    """
+
+
+class PriceTableSet(TypedDict):
+    currency: NotRequired[Currency]
+    """
+    Optional, so a caller can `PUT` back the table it read. It cannot change the currency: when sent it must equal the workspace currency, or the request is refused with `400` `validation_failed` and the field code `currency_mismatch` at `/currency`.
+    """
+    models: list[ModelRateInput]
+    """
+    The complete table, at most 200. `[]` empties it. A longer array is refused at its 201st entry with one `too_many` at `/models`, before any entry is validated.
     """

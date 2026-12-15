@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from allisall._decode import wire_name
 from allisall._generated import responses
+from allisall._types import UnknownCalculationSnapshot
 from test_operations import spec_operations
 from test_spec import load_spec
 
@@ -42,10 +43,16 @@ def sample(annotation: object, money: object = 12.5) -> Any:
     if origin is Literal:
         return args[0]
     if origin in (types.UnionType, typing.Union):
-        rest = [arg for arg in args if arg is not type(None) and arg is not str]
+        rest = [
+            arg
+            for arg in args
+            if arg is not type(None) and arg is not str and arg is not UnknownCalculationSnapshot
+        ]
         if not rest:
             return "text"
-        first = rest[0]
+        # A union of objects, such as a calculation snapshot's versions, samples its last
+        # branch: the current version.
+        first = rest[-1] if all(dataclasses.is_dataclass(arg) for arg in rest) else rest[0]
         if isinstance(first, type) and issubclass(first, StrEnum):
             return next(iter(first)).value
         return sample(first, money)

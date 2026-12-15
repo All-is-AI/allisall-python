@@ -47,9 +47,28 @@ class EventInput(TypedDict, total=False):
     cost: Decimal | int | float | None
     tokens_in: int | None
     tokens_out: int | None
+    tokens_in_cache_read: int | None
+    tokens_in_cache_write: int | None
+    tokens_in_cache_write_long: int | None
     model: str | None
     currency: str | None
     metadata: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnknownCalculationSnapshot:
+    """A calculation snapshot of a `snapshot_version` this SDK does not know.
+
+    The API may serve a later version without a new API version, so a calculation is never
+    refused for its snapshot's version. Handle this case beside `CalculationSnapshotV1` and
+    `CalculationSnapshotV2`, relying on nothing in `raw` but `snapshot_version`.
+    """
+
+    snapshot_version: int
+    """The version the snapshot was stored in."""
+    raw: Mapping[str, object]
+    """The snapshot as received: every integer an `int`, and every other number a `Decimal`,
+    never a `float`, so money keeps its digits."""
 
 
 class ErrorCode(StrEnum):

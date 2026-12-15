@@ -10,7 +10,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Literal, TypeAlias
 
-from allisall._types import EventCategory, FieldErrorCode
+from allisall._price_table import ModelRateBase, PriceTableBase
+from allisall._types import EventCategory, FieldErrorCode, UnknownCalculationSnapshot
 
 Uuid: TypeAlias = str
 """
@@ -93,6 +94,20 @@ class ValueModelStatus(StrEnum):
     ARCHIVED = "archived"
 
 
+class CostBasis(StrEnum):
+    """
+    How an event's cost was, or would be, reached. `sent`: the event carries its own `cost`. `price_table`: a model event the price table values from its tokens. `model_not_priced`: a model event with token counts whose model the price table does not price. `cache_rate_missing`: a model event with a cache count whose rates leave that count's rate unset. `no_model`: a model event with token counts and no `model`. `no_tokens`: a model event with no `cost` and no token counts. `outside_model`: an event outside the `model` category that carries a `cost` or token counts, which never count toward cost.
+    """
+
+    SENT = "sent"
+    PRICE_TABLE = "price_table"
+    MODEL_NOT_PRICED = "model_not_priced"
+    CACHE_RATE_MISSING = "cache_rate_missing"
+    NO_MODEL = "no_model"
+    NO_TOKENS = "no_tokens"
+    OUTSIDE_MODEL = "outside_model"
+
+
 class CalculationState(StrEnum):
     """
     A calculation's position in its lifecycle: `draft` → `validated` → `published`; `validated` → `draft` on reopen. Publication is terminal.
@@ -152,7 +167,7 @@ class UndefinedReason(StrEnum):
 
 class DisclosureKind(StrEnum):
     """
-    A coverage finding on a report. Each kind appears at most once per report. `no_value_model` means the client had no value model for the period. It replaces every other finding about value, so `empty`, `unpriced`, `key_unset`, `unmatched`, `unattributable` and `precedes` never appear beside it. `facts` per kind: `no_value_model` `{}`; `empty` `{}`; `unpriced` `{outcome_types: [{outcome_type, quantity}], outcome_types_omitted}`, at most 100 outcome types by quantity, largest first, with `outcome_types_omitted` counting the rest, which a report composed before the count existed lacks; `key_unset` `{}`; `unmatched` `{keys}`; `unattributable` `{events}`; `precedes` `{}`; `unpriceable` `{models}`; `uncosted` `{events}`; `token_valued` `{events}`; `unattributed` `{line_items}`; `partial` `{line_items}`; `truncated` `{prorated_through}`.
+    A coverage finding on a report. Each kind appears at most once per report. `no_value_model` means the client had no value model for the period. It replaces every other finding about value, so `empty`, `unpriced`, `key_unset`, `unmatched`, `unattributable` and `precedes` never appear beside it. `facts` per kind: `no_value_model` `{}`; `empty` `{}`; `unpriced` `{outcome_types: [{outcome_type, quantity}], outcome_types_omitted}`, at most 100 outcome types by quantity, largest first, with `outcome_types_omitted` counting the rest, which a report composed before the count existed lacks; `key_unset` `{}`; `unmatched` `{keys}`; `unattributable` `{events}`; `precedes` `{}`; `unpriceable` `{models}`; `uncosted` `{events}`; `token_valued` `{events}`; `outside_model` `{events}`; `unattributed` `{line_items}`; `partial` `{line_items}`; `truncated` `{prorated_through}`. `uncosted` counts the model events with no cost and either no token counts or no model; a report composed from a calculation whose snapshot is at `snapshot_version` 1 never lists it. `outside_model` counts the events of another category that carry a cost or token counts, which never count toward cost; it starts excluded, and a version 1 snapshot never lists it.
     """
 
     NO_VALUE_MODEL = "no_value_model"
@@ -168,6 +183,7 @@ class DisclosureKind(StrEnum):
     UNATTRIBUTED = "unattributed"
     PARTIAL = "partial"
     TRUNCATED = "truncated"
+    OUTSIDE_MODEL = "outside_model"
 
 
 class PortfolioExclusionReason(StrEnum):
@@ -520,35 +536,34 @@ class CostLineItem:
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelRate:
+class PriceTier:
     """
-    One model's token prices.
-    """
-
-    model: str
-    """
-    The model name events carry in `model`. Matched case-insensitively, after trimming.
-    """
-    input_per_1k: Decimal
-    """
-    The price of 1,000 input tokens, with at most 9 decimal places.
-    """
-    output_per_1k: Decimal
-    """
-    The price of 1,000 output tokens, with at most 9 decimal places.
+    A prompt-length tier's prices per million tokens, replacing every base rate.
     """
 
-
-@dataclass(frozen=True, kw_only=True)
-class PriceTable:
+    prompt_tokens_over: int
     """
-    The workspace's token prices for valuing model events that carry tokens and no cost.
+    The tier applies to an event whose `tokens_in` is greater than this. Of the tiers that apply, the one with the largest threshold prices the whole event, output included.
     """
-
-    currency: Currency
-    models: Sequence[ModelRate]
+    input_per_million: Decimal
     """
-    At most 200. Ascending by `model`, compared case-insensitively.
+    The price of a million uncached input tokens: `tokens_in` less its three cache counts.
+    """
+    output_per_million: Decimal
+    """
+    The price of a million output tokens.
+    """
+    cache_read_per_million: Decimal | None
+    """
+    The price of a million input tokens read from a prompt cache, or `null` when unset.
+    """
+    cache_write_per_million: Decimal | None
+    """
+    The price of a million input tokens written to the vendor's shorter-lived cache, or `null` when unset.
+    """
+    cache_write_long_per_million: Decimal | None
+    """
+    The price of a million input tokens written to the vendor's longer-lived cache, or `null` when unset.
     """
 
 
@@ -682,7 +697,62 @@ class ManualCostLine:
 @dataclass(frozen=True, kw_only=True)
 class TokenCostLine:
     """
-    Model events valued from their tokens at the price table.
+    Model events of one model valued from their tokens at one band of the price table: its base rates, or one prompt-length tier. Each count is summed over the events, and each rate is the one applied, so the line's total can be checked by hand.
+    """
+
+    model: str
+    prompt_tokens_over: int | None
+    """
+    The threshold of the price tier that priced these events, or `null` for the base rates.
+    """
+    events: int
+    tokens_in: int
+    """
+    Every input token summed, the cache counts included.
+    """
+    tokens_in_cache_read: int
+    """
+    The cache reads summed, each part of `tokens_in`.
+    """
+    tokens_in_cache_write: int
+    """
+    The shorter-lived cache writes summed, each part of `tokens_in`.
+    """
+    tokens_in_cache_write_long: int
+    """
+    The longer-lived cache writes summed, each part of `tokens_in`.
+    """
+    tokens_out: int
+    input_per_million: Decimal
+    """
+    The price of a million uncached input tokens applied.
+    """
+    output_per_million: Decimal
+    """
+    The price of a million output tokens applied.
+    """
+    cache_read_per_million: Decimal | None
+    """
+    The price of a million cache reads applied, or `null` when unset.
+    """
+    cache_write_per_million: Decimal | None
+    """
+    The price of a million shorter-lived cache writes applied, or `null` when unset.
+    """
+    cache_write_long_per_million: Decimal | None
+    """
+    The price of a million longer-lived cache writes applied, or `null` when unset.
+    """
+    total: Decimal
+    """
+    `((tokens_in − the three cache counts) × input_per_million + each cache count × its rate + tokens_out × output_per_million) / 1,000,000`, rounded to the currency's minor units. A cache count of 0 adds nothing, whether its rate is set or not.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class TokenCostLineV1:
+    """
+    Model events valued from their tokens at the price table, one line per model, as a calculation stored before `snapshot_version` 2 holds it. Its rates are per 1,000 tokens.
     """
 
     model: str
@@ -726,23 +796,32 @@ class UnattributedLineItem:
     agent_name: str
 
 
+class UnpriceableReason(StrEnum):
+    """
+    Why the price table could not value an event. `model_not_priced`: no entry matches its model. `cache_rate_missing`: the event has a cache count above 0, and the rates that price it leave that count's rate unset.
+    """
+
+    MODEL_NOT_PRICED = "model_not_priced"
+    CACHE_RATE_MISSING = "cache_rate_missing"
+
+
 @dataclass(frozen=True, kw_only=True)
-class CostCoverageUnpriceableModel:
+class CostCoverageV1UnpriceableModel:
     model: str
     events: int
 
 
 @dataclass(frozen=True, kw_only=True)
-class CostCoverage:
+class CostCoverageV1:
     """
-    Every way cost could be missing from the total.
+    Every way cost could be missing from the total, as a calculation stored before `snapshot_version` 2 records it.
     """
 
     uncosted_model_events: int
     """
     Model events with no `cost`.
     """
-    unpriceable_models: Sequence[CostCoverageUnpriceableModel]
+    unpriceable_models: Sequence[CostCoverageV1UnpriceableModel]
     """
     Models on uncosted events that the price table does not price, by event count, largest first, then by model compared by Unicode code point. At most 100: `unpriceable_models_omitted` counts the rest.
     """
@@ -778,9 +857,9 @@ class CostCoverage:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CostResult:
+class CostResultV1:
     """
-    A cost computation.
+    A cost computation, as a calculation stored before `snapshot_version` 2 holds it.
     """
 
     pass_through: Decimal
@@ -804,7 +883,7 @@ class CostResult:
     """
     How many line items `manual_lines` leaves out, `0` when it lists every one.
     """
-    token_lines: Sequence[TokenCostLine]
+    token_lines: Sequence[TokenCostLineV1]
     """
     One line for each model the price table prices, so at most 200, as the price table holds at most 200 models. By `total`, largest first, then by model compared by Unicode code point.
     """
@@ -816,7 +895,7 @@ class CostResult:
     """
     How many agents `agent_lines` leaves out, `0` when it lists every one.
     """
-    coverage: CostCoverage
+    coverage: CostCoverageV1
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -832,21 +911,9 @@ class ClientValue(ValueResult):
 
 
 @dataclass(frozen=True, kw_only=True)
-class ClientCost(CostResult):
+class RoiResultV1:
     """
-    A client's operating cost over a period.
-    """
-
-    client_id: Uuid
-    currency: Currency
-    minor_units: MinorUnits
-    period: Period
-
-
-@dataclass(frozen=True, kw_only=True)
-class RoiResult:
-    """
-    A client's ROI over a period: value and cost, composed and divided.
+    A client's ROI over a period, as a calculation stored before `snapshot_version` 2 holds it.
     """
 
     client_id: Uuid
@@ -855,7 +922,7 @@ class RoiResult:
     period: Period
     ratios: Ratios
     value: ValueResult
-    cost: CostResult
+    cost: CostResultV1
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -935,6 +1002,18 @@ class AttributedEvent:
     """
     tokens_in: int | None
     tokens_out: int | None
+    tokens_in_cache_read: int | None
+    """
+    Input tokens read from a prompt cache, part of `tokens_in`; `null` when not sent.
+    """
+    tokens_in_cache_write: int | None
+    """
+    Input tokens written to the vendor's shorter-lived cache, part of `tokens_in`; `null` when not sent.
+    """
+    tokens_in_cache_write_long: int | None
+    """
+    Input tokens written to the vendor's longer-lived cache, part of `tokens_in`; `null` when not sent.
+    """
     model: str | None
     client_key: str | None
     """
@@ -956,6 +1035,10 @@ class AttributedEvent:
     client_name: str | None
     """
     The name of the client in `client_id`, or `null` with it.
+    """
+    cost_basis: CostBasis | str | None
+    """
+    How the event's cost was, or would be, reached under the price table at the time of the read, whether or not the event is attributed. An event of a published calculation can therefore show a basis other than the one its snapshot froze. `null` for an event outside the `model` category that carries neither a cost nor token counts.
     """
 
 
@@ -1126,37 +1209,12 @@ class Checklist:
 
 
 @dataclass(frozen=True, kw_only=True)
-class CalculationSnapshot(RoiResult):
+class CalculationSnapshotV1(RoiResultV1):
     """
-    The ROI result frozen when the calculation was created, never rewritten. It is served with the field names it was stored with. A change to its shape increments `snapshot_version`, and this spec describes every version still stored. Version 1 is the `RoiResult` shape. Every list is stored whole. When served, each list the live ROI read limits is put in the same order and limited the same way, and its count of omitted entries is added beside it, so a snapshot and a live read of the same data match. The frozen totals cover every entry.
+    A calculation snapshot stored before `snapshot_version` 2.
     """
 
     snapshot_version: Literal[1]
-
-
-@dataclass(frozen=True, kw_only=True)
-class Calculation:
-    """
-    A calculation: a client's ROI for one ended period, frozen for validation and publication.
-    """
-
-    id: Uuid
-    client_id: Uuid
-    state: CalculationState | str
-    period: Period
-    currency: Currency
-    minor_units: MinorUnits
-    value_total: Decimal | None
-    """
-    `null` when the client had no active value model.
-    """
-    cost_total: Decimal
-    ratios: Ratios
-    checklist: Checklist
-    created_at: Instant
-    validated_at: Instant | None
-    published_at: Instant | None
-    snapshot: CalculationSnapshot
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1251,7 +1309,7 @@ class Report:
     """
     disclosures: Sequence[Disclosure]
     """
-    In the order the calculation's coverage produced them. At most 12: each kind appears at most once, and `no_value_model` never appears beside the six findings about value it replaces.
+    In the order the calculation's coverage produced them. At most 13: each kind appears at most once, and `no_value_model` never appears beside the six findings about value it replaces.
     """
     share_token: str | None
     """
@@ -1335,7 +1393,10 @@ class PublicReportSnapshot:
     The calculation's snapshot, narrowed to what a recipient sees.
     """
 
-    snapshot_version: Literal[1]
+    snapshot_version: int
+    """
+    The version of the calculation snapshot this was narrowed from. The members here are the same in both versions. A later version may be served without a new API version: a client must not fail on a version it does not know.
+    """
     currency: Currency
     minor_units: MinorUnits
     period: Period
@@ -1370,7 +1431,7 @@ class PublicReport:
     """
     disclosures: Sequence[Disclosure]
     """
-    The included findings only, in report order. At most 12: each kind appears at most once, and `no_value_model` never appears beside the six findings about value it replaces.
+    The included findings only, in report order. At most 13: each kind appears at most once, and `no_value_model` never appears beside the six findings about value it replaces.
     """
     period: Period
     currency: Currency
@@ -1399,6 +1460,48 @@ class PortfolioClient:
     cost_total: Decimal | None
     roi: Ratio | None
     reason: PortfolioExclusionReason | str | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class DashboardCostCoverageUnpriceableModel:
+    model: str
+    events: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class DashboardCostCoverage:
+    """
+    What the counted clients' calculations for the month record about cost they could not see or estimated: the same calculations the totals sum.
+    """
+
+    token_valued_events: int
+    """
+    Model events valued from their token counts at the price table, so estimated, summed over the counted clients' calculations.
+    """
+    unpriceable_models: Sequence[DashboardCostCoverageUnpriceableModel]
+    """
+    Models whose events the price table could not value, grouped across the calculations by model compared case-insensitively after trimming, whatever the reason, with their events summed. By `events`, largest first, then by model compared by Unicode code point. At most 100: `unpriceable_models_omitted` counts the rest.
+    """
+    unpriceable_models_omitted: int
+    """
+    How many models `unpriceable_models` leaves out, `0` when it lists every one.
+    """
+    unpriceable_events: int
+    """
+    The events of every unpriceable model, listed or not.
+    """
+    uncosted_events: int
+    """
+    Model events with no cost and either no token counts or no model, which add nothing to the cost. Only calculations counted in `recorded` record them.
+    """
+    outside_model_events: int
+    """
+    Events outside the `model` category that carried a cost or token counts, which never count toward cost. Only calculations counted in `recorded` record them.
+    """
+    recorded: int
+    """
+    How many of the `counted` clients' calculations record `uncosted_events` and `outside_model_events`. A calculation whose snapshot is at `snapshot_version` 1 records neither. Each of its model events with no cost is in exactly one of two places, token counts or not: in `token_valued_events` when the price table held its model, where an event with no token counts adds 0 to the cost, and otherwise in `unpriceable_models` and `unpriceable_events`, where an event with no model is listed under the model `""`.
+    """
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1513,6 +1616,7 @@ class Dashboard:
     """
     How many charges `unallocated_charges` leaves out, `0` when it lists every one.
     """
+    cost_coverage: DashboardCostCoverage
     onboarding: DashboardOnboarding
 
 
@@ -1638,6 +1742,9 @@ class PreviewEvent:
     cost: Decimal | None
     tokens_in: int | None
     tokens_out: int | None
+    tokens_in_cache_read: int | None
+    tokens_in_cache_write: int | None
+    tokens_in_cache_write_long: int | None
     model: str | None
     currency: Currency | None
     metadata: Mapping[str, Any] | None
@@ -1646,7 +1753,7 @@ class PreviewEvent:
 @dataclass(frozen=True, kw_only=True)
 class PreviewRow:
     """
-    One of the first 20 data rows. A valid row has its `event` and `errors` `[]`; a rejected row has `event` `null` and 1 to 13 `errors`.
+    One of the first 20 data rows. A valid row has its `event` and `errors` `[]`; a rejected row has `event` `null` and 1 to 16 `errors`.
     """
 
     row: int
@@ -1656,7 +1763,7 @@ class PreviewRow:
     event: PreviewEvent | None
     errors: Sequence[ImportRowError]
     """
-    The row's problems, in the order the row's entries take in the response's `errors`. `[]` for a valid row. At most 13: one for each field a mapping can bind.
+    The row's problems, in the order the row's entries take in the response's `errors`. `[]` for a valid row. At most 16: one for each field a mapping can bind.
     """
 
 
@@ -1678,7 +1785,7 @@ class ImportPreview:
     """
     errors: Sequence[ImportRowError]
     """
-    One entry per problem, ascending by `row`. A row's entries follow the order its checks run: first whether the record can be read as CSV, then each field's cell and rules in field order, then the attribution guard. A row that fails one check is not checked by the later ones. At most 1,000 in all: the first 1,000 in that order, which may end partway through a row. A CSV row has at most 13 entries, one for each field a mapping can bind.
+    One entry per problem, ascending by `row`. A row's entries follow the order its checks run: first whether the record can be read as CSV, then each field's cell and rules in field order, then the attribution guard. A row that fails one check is not checked by the later ones. At most 1,000 in all: the first 1,000 in that order, which may end partway through a row. A CSV row has at most 16 entries, one for each field a mapping can bind.
     """
     errors_truncated: bool
     """
@@ -2148,6 +2255,200 @@ class Onboarding:
 
 
 @dataclass(frozen=True, kw_only=True)
+class ModelRate(ModelRateBase):
+    """
+    One model's token prices per million tokens. An event of this model is priced at the base rates here, or at the rates of the tier its `tokens_in` falls in.
+    """
+
+    model: str
+    """
+    The model name events carry in `model`. Matched case-insensitively, after trimming.
+    """
+    input_per_million: Decimal
+    """
+    The price of a million uncached input tokens: `tokens_in` less its three cache counts.
+    """
+    output_per_million: Decimal
+    """
+    The price of a million output tokens.
+    """
+    cache_read_per_million: Decimal | None
+    """
+    The price of a million input tokens read from a prompt cache, or `null` when unset.
+    """
+    cache_write_per_million: Decimal | None
+    """
+    The price of a million input tokens written to the vendor's shorter-lived cache, or `null` when unset.
+    """
+    cache_write_long_per_million: Decimal | None
+    """
+    The price of a million input tokens written to the vendor's longer-lived cache, or `null` when unset.
+    """
+    tiers: Sequence[PriceTier]
+    """
+    Prompt-length tiers, ascending by `prompt_tokens_over`. `[]` when the model is priced the same at every prompt length.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class PriceTable(PriceTableBase):
+    """
+    The workspace's token prices for valuing model events that carry tokens and no cost. Every rate is per million tokens. A rate is not money: cost computed from a rate is money, rounded to the currency's minor units.
+    """
+
+    currency: Currency
+    models: Sequence[ModelRate]
+    """
+    At most 200. Ascending by `model`, compared case-insensitively.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnpriceableModel:
+    """
+    A model whose events the price table could not value, for one reason.
+    """
+
+    model: str
+    events: int
+    reason: UnpriceableReason | str
+
+
+@dataclass(frozen=True, kw_only=True)
+class CostCoverage:
+    """
+    Every way cost could be missing from the total. The attributed model events are partitioned: each is in exactly one of `billed_events`, `untokened_events`, `no_model_events`, `unpriceable_events` and `token_valued_events`. Billed is tested first, then no token counts (`untokened_events`), then no model (`no_model_events`), then the price table (`unpriceable_events`, else `token_valued_events`). The five sum to `model_events`.
+    """
+
+    model_events: int
+    """
+    The model events attributed to the client in the period.
+    """
+    billed_events: int
+    """
+    Model events that carry their own `cost`, which always wins over the price table.
+    """
+    token_valued_events: int
+    """
+    Model events with no `cost` valued from their token counts at the price table. Their cost is an estimate.
+    """
+    unpriceable_events: int
+    """
+    Model events with no `cost` and with token counts that the price table could not value: it holds no entry for their model, or the entry lacks a cache rate their counts need. They add nothing to the cost. Counts every one, listed in `unpriceable_models` or not.
+    """
+    unpriceable_models: Sequence[UnpriceableModel]
+    """
+    The unpriceable events by model, one entry per model with the reason its events could not be valued. By event count, largest first, then by model compared by Unicode code point, then by reason. At most 100: `unpriceable_models_omitted` counts the rest.
+    """
+    unpriceable_models_omitted: int
+    """
+    How many entries `unpriceable_models` leaves out, `0` when it lists every one.
+    """
+    no_model_events: int
+    """
+    Model events with no `cost`, with token counts, and with no `model`. They add nothing to the cost.
+    """
+    untokened_events: int
+    """
+    Model events with no `cost` and no token counts: `tokens_in` and `tokens_out` both `null`. They add nothing to the cost.
+    """
+    outside_model_events: int
+    """
+    Events of another category attributed to the client that carry a `cost` or token counts. Only `model` events count toward cost, so these add nothing to it. Not part of `model_events`.
+    """
+    unattributed_line_items: Sequence[UnattributedLineItem]
+    """
+    By label compared by Unicode code point, then by `id`. At most 100: `unattributed_line_items_omitted` counts the rest.
+    """
+    unattributed_line_items_omitted: int
+    """
+    How many unattributed line items `unattributed_line_items` leaves out, `0` when it lists every one.
+    """
+    partially_covered_line_items: Sequence[ManualCostLine]
+    """
+    Line items covering only part of the period, by `total`, largest first, then by `id`. At most 100: `partially_covered_line_items_omitted` counts the rest.
+    """
+    partially_covered_line_items_omitted: int
+    """
+    How many partly covering line items `partially_covered_line_items` leaves out, `0` when it lists every one.
+    """
+    prorated_through: Date
+    period_truncated: bool
+    """
+    Whether proration stopped before the end of the period because the period has not ended.
+    """
+
+
+@dataclass(frozen=True, kw_only=True)
+class CostResult:
+    """
+    A cost computation.
+    """
+
+    pass_through: Decimal
+    """
+    The sum of event `cost`.
+    """
+    token_valued: Decimal
+    """
+    Uncosted model events valued at the price table.
+    """
+    manual: Decimal
+    """
+    Cost line items, prorated. The sum covers every line item, listed or not.
+    """
+    total: Decimal
+    manual_lines: Sequence[ManualCostLine]
+    """
+    The cost line items reaching the client in the period, by `total`, largest first, then by `id`. At most 100: `manual_lines_omitted` counts the rest.
+    """
+    manual_lines_omitted: int
+    """
+    How many line items `manual_lines` leaves out, `0` when it lists every one.
+    """
+    token_lines: Sequence[TokenCostLine]
+    """
+    One line for each model and band that valued an event: a model's base rates and each of its tiers are separate lines. At most 1,000, as the price table holds at most 200 models of at most five bands. By model compared case-insensitively, then by Unicode code point, then by `prompt_tokens_over`, the base rates first.
+    """
+    agent_lines: Sequence[AgentCostLine]
+    """
+    Cost per agent, by `total`, largest first, then by `agent_id`. At most 100: `agent_lines_omitted` counts the rest.
+    """
+    agent_lines_omitted: int
+    """
+    How many agents `agent_lines` leaves out, `0` when it lists every one.
+    """
+    coverage: CostCoverage
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClientCost(CostResult):
+    """
+    A client's operating cost over a period.
+    """
+
+    client_id: Uuid
+    currency: Currency
+    minor_units: MinorUnits
+    period: Period
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoiResult:
+    """
+    A client's ROI over a period: value and cost, composed and divided.
+    """
+
+    client_id: Uuid
+    currency: Currency
+    minor_units: MinorUnits
+    period: Period
+    ratios: Ratios
+    value: ValueResult
+    cost: CostResult
+
+
+@dataclass(frozen=True, kw_only=True)
 class EventSummary:
     """
     How many events a view of the workspace's events holds: in all, per day and per category.
@@ -2174,6 +2475,15 @@ class EventSummary:
     """
     One entry per category, in the order `session`, `task`, `model`, `outcome`, `exception`, zeros included. With `category` sent, the others are `0`.
     """
+
+
+@dataclass(frozen=True, kw_only=True)
+class CalculationSnapshotV2(RoiResult):
+    """
+    A calculation snapshot in the current `RoiResult` shape.
+    """
+
+    snapshot_version: Literal[2]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -2210,6 +2520,39 @@ class AppliedImportMapping:
     """
     The field delimiter. `,` when the import named none.
     """
+
+
+CalculationSnapshot: TypeAlias = (
+    CalculationSnapshotV1 | CalculationSnapshotV2 | UnknownCalculationSnapshot
+)
+"""
+The ROI result frozen when the calculation was created, never rewritten. It is served with the field names it was stored with. A change to its shape increments `snapshot_version`, and this spec describes every version still stored: read `snapshot_version` first. Version 2 is the `RoiResult` shape, which every calculation created now stores. Version 1 is `RoiResultV1`, stored before the cost breakdown gained token lines per price tier and the coverage partition: its token rates are per 1,000 tokens, and its coverage counts `uncosted_model_events`. Every list is stored whole. When served, each list the live ROI read limits is put in the same order and limited the same way, and its count of omitted entries is added beside it, so a snapshot and a live read of the same data match. The frozen totals cover every entry. A later `snapshot_version` may be served without a new API version, as a new enum value may: a client must not fail on a version it does not know, and can rely only on `snapshot_version` in such a snapshot.
+"""
+
+
+@dataclass(frozen=True, kw_only=True)
+class Calculation:
+    """
+    A calculation: a client's ROI for one ended period, frozen for validation and publication.
+    """
+
+    id: Uuid
+    client_id: Uuid
+    state: CalculationState | str
+    period: Period
+    currency: Currency
+    minor_units: MinorUnits
+    value_total: Decimal | None
+    """
+    `null` when the client had no active value model.
+    """
+    cost_total: Decimal
+    ratios: Ratios
+    checklist: Checklist
+    created_at: Instant
+    validated_at: Instant | None
+    published_at: Instant | None
+    snapshot: CalculationSnapshot
 
 
 @dataclass(frozen=True, kw_only=True)

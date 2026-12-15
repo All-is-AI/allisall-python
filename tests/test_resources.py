@@ -634,13 +634,13 @@ CASES = [
         "setPriceTable",
         "cost.set_price_table",
         lambda c: c.cost.set_price_table(
-            {"models": [{"model": "gpt-4o", "input_per_1k": 0.375, "output_per_1k": 1.5}]},
+            {"models": [{"model": "gpt-4o", "input_per_million": 2.5, "output_per_million": 10}]},
             **OPTIONS,
         ),
         "PUT",
         "/v1/price-table",
         PriceTable,
-        body={"models": [{"model": "gpt-4o", "input_per_1k": 0.375, "output_per_1k": 1.5}]},
+        body={"models": [{"model": "gpt-4o", "input_per_million": 2.5, "output_per_million": 10}]},
     ),
     Case(
         "getClientValue",
@@ -1569,3 +1569,66 @@ def test_a_client_s_renewal_term_is_sent_and_returned_and_none_clears_it(
         {"renewal_term": "monthly"},
         {"renewal_term": None},
     ]
+
+
+def test_a_calculation_of_a_later_snapshot_version_is_returned(
+    make: Callable[..., Harness],
+) -> None:
+    # The API may serve a later version without a new API version: the read succeeds.
+    snapshot = '{"snapshot_version":3,"cost":{"total":0.12345678901234567890}}'
+    body = json.dumps(sample(response_class("getCalculation"))).replace(
+        json.dumps(sample(response_class("getCalculation"))["snapshot"]), snapshot
+    )
+    harness = make(lambda request: httpx.Response(200, content=body.encode()))
+    result = complete(harness, lambda c: c.calculations.get("calc-1"))
+    assert isinstance(result.snapshot, allisall.UnknownCalculationSnapshot)
+    assert result.snapshot.snapshot_version == 3
+    assert result.snapshot.raw == {
+        "cost": {"total": Decimal("0.12345678901234567890")},
+        "snapshot_version": 3,
+    }
+
+
+PRICE_TABLE_READ = (
+    '{"currency":"USD","models":[{"model":"m","input_per_million":1e-7,'
+    '"output_per_million":0.12345678901234567890,"cache_read_per_million":0.30,'
+    '"cache_write_per_million":null,"cache_write_long_per_million":null,'
+    '"tiers":[{"prompt_tokens_over":200000,"input_per_million":6E0,"output_per_million":22.50,'
+    '"cache_read_per_million":0.60,"cache_write_per_million":null,'
+    '"cache_write_long_per_million":null}]}]}'
+)
+
+
+def test_a_price_table_read_is_sent_back_through_to_input(make: Callable[..., Harness]) -> None:
+    harness = make(lambda request: httpx.Response(200, content=PRICE_TABLE_READ.encode()))
+    table = complete(harness, lambda c: c.cost.get_price_table())
+    complete(harness, lambda c: c.cost.set_price_table(table.to_input()))
+    assert harness.requests[1].content == (
+        b'{"currency":"USD","models":[{"model":"m","input_per_million":0.0000001,'
+        b'"output_per_million":0.12345678901234567890,"cache_read_per_million":0.30,'
+        b'"tiers":[{"prompt_tokens_over":200000,"input_per_million":6,'
+        b'"output_per_million":22.50,"cache_read_per_million":0.60}]}]}'
+    )
+
+
+def test_a_model_rate_s_input_names_every_member_it_reads() -> None:
+    # A member added to ModelRate or PriceTier that to_input does not copy fails here.
+    table = decode_price_table(PRICE_TABLE_READ.replace("null", "1"))
+    (rate,) = table.models
+    sent = rate.to_input()
+    assert set(sent) == {f.name for f in dataclasses.fields(rate)}
+    (tier,) = sent["tiers"]
+    assert set(tier) == {f.name for f in dataclasses.fields(rate.tiers[0])}
+
+
+def test_an_empty_price_table_s_input_empties_it() -> None:
+    assert decode_price_table('{"currency":"JPY","models":[]}').to_input() == {
+        "currency": "JPY",
+        "models": [],
+    }
+
+
+def decode_price_table(text: str) -> allisall.PriceTable:
+    from allisall._decode import decode
+
+    return decode(allisall.PriceTable, text)

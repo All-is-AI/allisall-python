@@ -9,7 +9,11 @@ annotated `float`, a number, whether parsed as a `Decimal` or an `int`, is conve
 The decoder reads each class's annotations once, and builds a plan of small functions from them.
 A response member the class does not declare is ignored. An open set of codes, annotated
 `SomeEnum | str`, gives the enum's member when the enum lists the value, and the `str` itself
-otherwise. Scalars the decoder need not convert are not checked.
+otherwise. A union of dataclasses is supported only when each declares one member, the
+discriminator, as a `Literal` of values no other branch lists, such as a calculation snapshot's
+`snapshot_version`: the value of that member chooses the branch. Such a union may also hold
+`UnknownCalculationSnapshot`, which an integer no branch lists builds, with the object as parsed.
+Scalars the decoder need not convert are not checked.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from enum import StrEnum
 from typing import Any, Literal, TypeVar, cast
 
 from ._pointer import escape
+from ._types import UnknownCalculationSnapshot
 
 T = TypeVar("T")
 
@@ -145,6 +150,8 @@ def _union_builder(args: tuple[object, ...], annotation: object) -> Builder:
     elif _is_open_literal(rest):
         # The event category: an open set kept as its Literal, so the value stays a str.
         inner = _as_is
+    elif (discriminated := _discriminated(rest)) is not None:
+        inner = _discriminated_builder(*discriminated)
     else:
         # Any other union, such as two dataclasses or `str | int`, would need the decoder to
         # choose a branch. Refused here, so a spec change that brings one fails the check.
@@ -189,6 +196,77 @@ def _open_enum_builder(enum: type[StrEnum]) -> Builder:
         return value
 
     return build_open_enum
+
+
+def _discriminated(
+    args: tuple[object, ...],
+) -> tuple[str, dict[object, Builder], bool] | None:
+    """The discriminator member, a builder per value, and whether an integer no branch lists
+    builds `UnknownCalculationSnapshot`, when `args` are dataclasses that each declare one member,
+    of the same name, as a `Literal` whose values no other branch lists, with
+    `UnknownCalculationSnapshot` beside them or not."""
+    unknown = UnknownCalculationSnapshot in args
+    args = tuple(arg for arg in args if arg is not UnknownCalculationSnapshot)
+    if not args or not all(isinstance(arg, type) and dataclasses.is_dataclass(arg) for arg in args):
+        return None
+    names: set[str] | None = None
+    literals: list[dict[str, tuple[object, ...]]] = []
+    for arg in args:
+        hints = typing.get_type_hints(cast(type, arg))
+        found = {
+            name: typing.get_args(hint)
+            for name, hint in hints.items()
+            if typing.get_origin(hint) is Literal
+        }
+        literals.append(found)
+        names = set(found) if names is None else names & set(found)
+    if names is None or len(names) != 1:
+        return None
+    (name,) = names
+    branches: dict[object, Builder] = {}
+    for arg, found in zip(args, literals, strict=True):
+        for value in found[name]:
+            if value in branches:
+                return None
+            branches[value] = _builder(arg)
+    if unknown and wire_name(name) != "snapshot_version":
+        return None
+    return wire_name(name), branches, unknown
+
+
+def _discriminated_builder(member: str, branches: dict[object, Builder], unknown: bool) -> Builder:
+    def build_discriminated(value: object, pointer: str) -> object:
+        if not isinstance(value, dict):
+            raise ShapeError(pointer, f"expected an object, found {_kind(value)}")
+        if member not in value:
+            raise ShapeError(pointer, f"the required member {member!r} is absent")
+        tag = value[member]
+        branch = (
+            branches.get(tag) if isinstance(tag, str | int) and not isinstance(tag, bool) else None
+        )
+        if branch is None and unknown and isinstance(tag, int) and not isinstance(tag, bool):
+            return UnknownCalculationSnapshot(snapshot_version=tag, raw=_exact_copy(value))
+        if branch is None:
+            raise ShapeError(
+                f"{pointer}/{escape(member)}", f"{tag!r} is not a {member} this SDK can read"
+            )
+        return branch(value, pointer)
+
+    return build_discriminated
+
+
+def _exact_copy(value: dict[str, object]) -> dict[str, object]:
+    """An object as parsed, copied: integers stay `int` and every other number a `Decimal`.
+    Unlike free-form JSON, no number becomes a `float`."""
+
+    def copy(item: object) -> object:
+        if isinstance(item, dict):
+            return {name: copy(member) for name, member in item.items()}
+        if isinstance(item, list):
+            return [copy(element) for element in item]
+        return item
+
+    return {name: copy(member) for name, member in value.items()}
 
 
 def _sequence_builder(item: Builder) -> Builder:

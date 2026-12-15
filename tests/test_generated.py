@@ -180,8 +180,20 @@ def follow(root: object, path: Sequence[str]) -> tuple[object, str]:
     """The annotation at `path` from `root`, and where it was found, as `Class.member`."""
     hint: object = root
     where = getattr(root, "__name__", repr(root))
-    for segment in path:
+    for index, segment in enumerate(path):
         hint = strip(hint)
+        if typing.get_origin(hint) in (types.UnionType, typing.Union):
+            # A `oneOf` of objects, such as a calculation snapshot's versions: the path is in
+            # at least one branch, and every branch holding it gives the same annotation.
+            found: list[tuple[object, str]] = []
+            for branch in typing.get_args(hint):
+                try:
+                    found.append(follow(branch, path[index:]))
+                except AssertionError:
+                    continue
+            assert found, f"{where} has no branch holding {'/'.join(path[index:])}"
+            assert len({repr(strip(h)) for h, _ in found}) == 1, found
+            return found[0]
         if segment == "*":
             assert typing.get_origin(hint) in (Sequence, list), f"{where} is not an array"
             hint = typing.get_args(hint)[0]
@@ -307,7 +319,7 @@ def test_a_changed_spec_makes_the_committed_files_stale(
 def test_every_response_money_value_is_a_decimal() -> None:
     count, operations, wrong = response_money(load_spec(), responses)
     assert wrong == []
-    assert (count, len(operations)) == (126, 27)
+    assert (count, len(operations)) == (190, 27)
 
 
 def test_every_request_money_member_is_widened() -> None:
@@ -318,8 +330,17 @@ def test_every_request_money_member_is_widened() -> None:
         "ValueLineItemInput.unit_value",
         "CostLineItemCreate.monthly_amount",
         "CostLineItemPatch.monthly_amount",
-        "ModelRateInput.input_per_1k",
-        "ModelRateInput.output_per_1k",
+        *(
+            f"{schema}.{rate}"
+            for schema in ("ModelRateInput", "PriceTierInput")
+            for rate in (
+                "input_per_million",
+                "output_per_million",
+                "cache_read_per_million",
+                "cache_write_per_million",
+                "cache_write_long_per_million",
+            )
+        ),
     }
     # The script names each of them, so it widens no member the walk does not find.
     assert set(script().REQUEST_MONEY_MEMBERS) == found
@@ -404,7 +425,7 @@ def test_every_open_site_in_a_response_is_an_enum_or_a_string() -> None:
                 assert issubclass(enum, StrEnum), where
     # The guided setup's two among them: a step's `step`, and `current_step`.
     assert {"OnboardingStepProgress.step", "Onboarding.current_step"} <= sites
-    assert len(sites) == 29
+    assert len(sites) == 31
 
     # And no annotation is open that the document does not make open.
     generated_open = {
@@ -421,7 +442,14 @@ def test_every_open_site_in_a_response_is_an_enum_or_a_string() -> None:
 
 @pytest.mark.parametrize("module", [requests, responses])
 def test_no_generated_class_name_ends_in_a_digit(module: ModuleType) -> None:
-    assert [cls.__name__ for cls in classes(module) if cls.__name__[-1].isdigit()] == []
+    # A name the generator invents never ends in a digit; a schema's own name may, as a
+    # stored version's does, such as `CalculationSnapshotV1`.
+    named = schemas_of(load_spec())
+    assert [
+        cls.__name__
+        for cls in classes(module)
+        if cls.__name__[-1].isdigit() and cls.__name__ not in named
+    ] == []
 
 
 def test_the_inline_client_of_an_agent_detail_has_its_mapped_name() -> None:
@@ -707,6 +735,21 @@ PUBLIC_NAMES = {
     "RenewalTerm",
     "RenewalTermFilter",
     "RenewalWindow",
+    # 0.6's token pricing: price tiers, the coverage partition, and the snapshot versions.
+    "PriceTier",
+    "PriceTierInput",
+    "CostBasis",
+    "UnpriceableModel",
+    "UnpriceableReason",
+    "DashboardCostCoverage",
+    "CalculationSnapshotV1",
+    "CalculationSnapshotV2",
+    "RoiResultV1",
+    "CostResultV1",
+    "TokenCostLineV1",
+    "CostCoverageV1",
+    # Hand-written: a calculation snapshot of a later version.
+    "UnknownCalculationSnapshot",
 }
 
 # Reached only by operations the SDK does not call, so never written or exported.
@@ -714,7 +757,7 @@ NOT_EXPOSED = {"InviteRedemption", "WorkspaceCreate", "OpenInvite"}
 
 
 def test_the_public_names() -> None:
-    assert len(PUBLIC_NAMES) == 15 + 4 + 1 + 114
+    assert len(PUBLIC_NAMES) == 15 + 4 + 1 + 126 + 1
     assert set(allisall.__all__) == PUBLIC_NAMES
     assert len(allisall.__all__) == len(PUBLIC_NAMES)
     for name in allisall.__all__:
@@ -741,7 +784,7 @@ def test_the_schema_names_follow_the_export_rule() -> None:
     reached = script().reached(document, script().request_roots(document)) | script().reached(
         document, script().response_roots(document)
     )
-    assert len(reached) == 133
+    assert len(reached) == 145
     assert not reached & NOT_EXPOSED
     scalars = {
         "Uuid",
@@ -760,7 +803,7 @@ def test_the_schema_names_follow_the_export_rule() -> None:
     kept = {"EventCategory", "EventInput", "IngestRowError", "FieldErrorCode"}
     internal = {"EventBatch", "IngestResult", "ImportUpload"}
     exported = reached - scalars - kept - internal
-    assert len(exported) == 114
+    assert len(exported) == 126
     assert exported <= PUBLIC_NAMES
 
 
